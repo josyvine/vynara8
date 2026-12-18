@@ -15,6 +15,7 @@ import com.example.ai.ApiKeyManager;
 import com.example.ai.protocol.AIPipelineMode;
 import com.example.cloud.CloudProvider;
 import com.example.cloud.GitHubOAuthService;
+import com.example.cloud.GitHubWorkflowBridge;
 import com.example.runtime.ProjectRuntime;
 import com.example.ui.AssetsFragment;
 import com.example.ui.CreateFragment;
@@ -59,6 +60,10 @@ public class MainActivity extends AppCompatActivity {
             if (id == R.id.nav_create) {
                 // If a 3D model generation is currently running, restore the live progress screen
                 if (activeProductionFragment != null && isProductionRunning()) {
+                    Fragment current = getSupportFragmentManager().findFragmentById(R.id.fragment_container);
+                    if (current == activeProductionFragment && activeProductionFragment.isVisible()) {
+                        return true;
+                    }
                     VynaraLogger.system("MainActivity: Restoring in-progress production monitor...");
                     loadFragment(activeProductionFragment);
                 } else {
@@ -205,6 +210,7 @@ public class MainActivity extends AppCompatActivity {
      * Primary production routing entry point carrying the strict pipeline mode.
      */
     public void startProduction(String prompt, String style, String targetEngine, String pipelineModeId, List<String> referenceImageUris) {
+        GitHubWorkflowBridge.cancelActivePolling();
         AIPipelineMode resolvedMode = AIPipelineMode.fromDisplayNameSafe(pipelineModeId);
         VynaraLogger.system("MainActivity: Routing production to -> " + resolvedMode.getDisplayName() + " [" + resolvedMode.getId() + "]");
         
@@ -217,10 +223,11 @@ public class MainActivity extends AppCompatActivity {
      * Checks whether an AI generation pipeline is actively running in the background.
      */
     public boolean isProductionRunning() {
-        return activeProductionFragment != null;
+        return activeProductionFragment != null && !activeProductionFragment.isRemoving();
     }
 
     public void clearActiveProduction() {
+        GitHubWorkflowBridge.cancelActivePolling();
         this.activeProductionFragment = null;
     }
 
