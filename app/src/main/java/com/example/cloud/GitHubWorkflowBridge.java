@@ -26,6 +26,7 @@ import java.text.SimpleDateFormat;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -42,10 +43,12 @@ public class GitHubWorkflowBridge {
     private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json; charset=utf-8");
     // 300 seconds HTTP socket timeout for network resilience
     private static final int DEFAULT_TIMEOUT_SECONDS = 300;
-    private static final long POLLING_INTERVAL_MS = 2500; // Optimized polling interval (2.5s)
-    private static final long MAX_POLLING_DURATION_MS = 600000; // 10 minutes timeout (supports high-fidelity renders)
+    private static final long POLLING_INTERVAL_MS = 6000; // Optimized polling interval (6.0s to prevent GitHub API rate limiting)
+    private static final long MAX_POLLING_DURATION_MS = 960000; // 16 minutes timeout (safely exceeds 15m workflow limit)
     private static final int MAX_ARTIFACT_RETRY_ATTEMPTS = 10; // 10 retries window for run-specific artifact indexing
     private static final long ARTIFACT_RETRY_DELAY_MS = 1500; // 1.5 seconds between artifact retries
+
+    private static final AtomicLong sPollingSessionSeq = new AtomicLong(0);
 
     private static volatile String sLastBlenderError = null;
     private static volatile String sLastBlenderTraceback = null;
@@ -102,6 +105,10 @@ public class GitHubWorkflowBridge {
                 .retryOnConnectionFailure(true)
                 .build();
         this.mainHandler = new Handler(Looper.getMainLooper());
+    }
+
+    public static void cancelActivePolling() {
+        sPollingSessionSeq.incrementAndGet();
     }
 
     public static String getLastBlenderError() {
@@ -814,6 +821,7 @@ public class GitHubWorkflowBridge {
             return;
         }
 
+        final long pollingSessionId = sPollingSessionSeq.incrementAndGet();
         final long dispatchTimeMs = System.currentTimeMillis();
         final long[] activeRunId = new long[]{-1};
         clearLastBlenderError();
@@ -824,6 +832,11 @@ public class GitHubWorkflowBridge {
         pollRunnable[0] = new Runnable() {
             @Override
             public void run() {
+                if (pollingSessionId != sPollingSessionSeq.get()) {
+                    VynaraLogger.system("GitHubWorkflowBridge: Superseded or cancelled polling session terminated cleanly.");
+                    return;
+                }
+
                 if (System.currentTimeMillis() - dispatchTimeMs > MAX_POLLING_DURATION_MS) {
                     String timeoutMsg = "GitHub Actions workflow execution timed out after " + (MAX_POLLING_DURATION_MS / 1000) + "s.";
                     sLastBlenderError = "TimeoutError: Script execution timed out after " + (MAX_POLLING_DURATION_MS / 1000) + "s";
@@ -848,12 +861,17 @@ public class GitHubWorkflowBridge {
                 httpClient.newCall(request).enqueue(new Callback() {
                     @Override
                     public void onFailure(Call call, IOException e) {
+                        if (pollingSessionId != sPollingSessionSeq.get()) return;
                         VynaraLogger.e("Workflow status check failed: " + e.getMessage());
                         mainHandler.postDelayed(pollRunnable[0], POLLING_INTERVAL_MS);
                     }
 
                     @Override
                     public void onResponse(Call call, Response response) throws IOException {
+                        if (pollingSessionId != sPollingSessionSeq.get()) {
+                            response.close();
+                            return;
+                        }
                         try (ResponseBody responseBody = response.body()) {
                             if (!response.isSuccessful() || responseBody == null) {
                                 VynaraLogger.e("Workflow runs query failed: HTTP " + response.code());
@@ -893,8 +911,8 @@ public class GitHubWorkflowBridge {
                                             || "waiting".equals(status) || "requested".equals(status)
                                             || "pending".equals(status);
 
-                                    // 1. Any active/in-progress run not excluded is immediately matched
-                                    if (isLive) {
+                                    // 1. Any active/in-progress run from the current dispatch window (prevents latching onto old stale runs)
+                                    if (isLive && (runCreatedAtMs == 0 || runCreatedAtMs >= (dispatchTimeMs - 120000))) {
                                         targetRun = r;
                                         break;
                                     }
@@ -924,7 +942,7 @@ public class GitHubWorkflowBridge {
                                         VynaraLogger.system("GitHubWorkflowBridge: Workflow run #" + runId + " finished [" + conclusion + "]. Downloading artifacts...");
                                         mainHandler.post(() -> callback.onStatusUpdate("downloading", "Downloading worker artifacts..."));
 
-                                        pollAndDownloadArtifact(repository, personalAccessToken, runId, assetId, destinationFile, callback, 1, MAX_ARTIFACT_RETRY_ATTEMPTS, conclusion);
+                                        pollAndDownloadArtifact(repository, personalAccessToken, runId, assetId, destinationFile, callback, 1, MAX_ARTIFACT_RETRY_ATTEMPTS, conclusion, pollingSessionId);
                                         return;
                                     }
                                 } else {
@@ -933,11 +951,15 @@ public class GitHubWorkflowBridge {
                                 }
                             }
 
-                            mainHandler.postDelayed(pollRunnable[0], POLLING_INTERVAL_MS);
+                            if (pollingSessionId == sPollingSessionSeq.get()) {
+                                mainHandler.postDelayed(pollRunnable[0], POLLING_INTERVAL_MS);
+                            }
 
                         } catch (Exception ex) {
                             VynaraLogger.e("Error parsing workflow status: " + ex.getMessage(), ex);
-                            mainHandler.postDelayed(pollRunnable[0], POLLING_INTERVAL_MS);
+                            if (pollingSessionId == sPollingSessionSeq.get()) {
+                                mainHandler.postDelayed(pollRunnable[0], POLLING_INTERVAL_MS);
+                            }
                         }
                     }
                 });
@@ -955,7 +977,10 @@ public class GitHubWorkflowBridge {
                                          WorkflowPollingCallback callback,
                                          int attempt,
                                          int maxAttempts,
-                                         String conclusion) {
+                                         String conclusion,
+                                         long pollingSessionId) {
+        if (pollingSessionId != sPollingSessionSeq.get()) return;
+
         downloadWorkflowArtifactForRun(repository, personalAccessToken, runId, assetId, destinationFile, new ArtifactDownloadCallback() {
             @Override
             public void onProgress(int percentage, long bytesRead, long totalBytes) {
@@ -964,6 +989,7 @@ public class GitHubWorkflowBridge {
 
             @Override
             public void onSuccess(File downloadedFile) {
+                if (pollingSessionId != sPollingSessionSeq.get()) return;
                 VynaraLogger.system("GitHubWorkflowBridge: Artifact extracted successfully: " + downloadedFile.getAbsolutePath());
                 if (sLastRenderImage != null) {
                     callback.onRenderPreviewReady(sLastRenderImage);
@@ -986,16 +1012,18 @@ public class GitHubWorkflowBridge {
 
             @Override
             public void onScriptExecutionFailed(String errorTraceback) {
+                if (pollingSessionId != sPollingSessionSeq.get()) return;
                 VynaraLogger.e("GitHubWorkflowBridge: Blender script failure captured from artifact: " + errorTraceback);
                 mainHandler.post(() -> callback.onScriptExecutionFailed(runId, errorTraceback));
             }
 
             @Override
             public void onError(String errorMessage) {
+                if (pollingSessionId != sPollingSessionSeq.get()) return;
                 if (attempt < maxAttempts) {
                     VynaraLogger.system("GitHubWorkflowBridge: Waiting for run artifact indexing (attempt " + attempt + "/" + maxAttempts + ")...");
                     mainHandler.post(() -> callback.onStatusUpdate("indexing", "Waiting for artifact indexing (" + attempt + "/" + maxAttempts + ")..."));
-                    mainHandler.postDelayed(() -> pollAndDownloadArtifact(repository, personalAccessToken, runId, assetId, destinationFile, callback, attempt + 1, maxAttempts, conclusion), ARTIFACT_RETRY_DELAY_MS);
+                    mainHandler.postDelayed(() -> pollAndDownloadArtifact(repository, personalAccessToken, runId, assetId, destinationFile, callback, attempt + 1, maxAttempts, conclusion, pollingSessionId), ARTIFACT_RETRY_DELAY_MS);
                 } else {
                     if ("failure".equalsIgnoreCase(conclusion)) {
                         VynaraLogger.system("GitHubWorkflowBridge: No artifact zip found for failed run. Attempting raw runner log extraction...");
