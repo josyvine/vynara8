@@ -284,7 +284,9 @@ public class AIOrchestrator {
         sysInstBuilder.append("10. Standard operators: `bpy.ops.mesh.primitive_cube_add`, `bpy.ops.mesh.primitive_plane_add`, `bpy.ops.mesh.primitive_cylinder_add`.\n");
         sysInstBuilder.append("11. Lighting & Camera operators: ALWAYS use `bpy.ops.object.light_add(type='SUN'|'POINT'|'SPOT'|'AREA', location=...)` and `bpy.ops.object.camera_add(location=...)`.\n");
         sysInstBuilder.append("12. HEADLESS RUNNER CPU MANDATE: Never call get_devices(). Always use: `bpy.context.scene.cycles.device = 'CPU'`.\n");
-        sysInstBuilder.append("13. SHADER NODES CREATION RULE: ALWAYS use: `node = nodes.new(type='ShaderNodeOutputMaterial')` and set location via `node.location = (x, y)`.");
+        sysInstBuilder.append("13. SHADER NODES CREATION RULE: ALWAYS use: `node = nodes.new(type='ShaderNodeOutputMaterial')` and set location via `node.location = (x, y)`.\n");
+        sysInstBuilder.append("14. CLOUD CPU PERFORMANCE RULE: NEVER set `cycles.samples` above 24 and NEVER call `bpy.ops.render.render()` directly (the Phase 3 harness automatically handles GLB export and preview rendering).\n");
+        sysInstBuilder.append("15. SUBDIVISION SAFETY RULE: Keep Subdivision Surface modifiers (`SUBSURF`) at `levels <= 2` and `render_levels <= 2` so headless 2-core CPU runners do not time out.");
 
         StringBuilder promptBuilder = new StringBuilder();
         promptBuilder.append("USER PROMPT: ").append(userPrompt).append("\n");
@@ -361,10 +363,21 @@ public class AIOrchestrator {
         sb.append("bpy.ops.object.select_all(action='SELECT')\n");
         sb.append("bpy.ops.object.delete(use_global=False)\n\n");
 
-        sb.append("# Enforce Headless CPU Cycles Device\n");
+        sb.append("# Enforce Headless CPU Cycles Device & Fast Bounce Caps\n");
         sb.append("try:\n");
         sb.append("    bpy.context.scene.render.engine = 'CYCLES'\n");
         sb.append("    bpy.context.scene.cycles.device = 'CPU'\n");
+        sb.append("    bpy.context.scene.cycles.samples = 16\n");
+        sb.append("    bpy.context.scene.cycles.preview_samples = 8\n");
+        sb.append("    bpy.context.scene.cycles.use_adaptive_sampling = True\n");
+        sb.append("    bpy.context.scene.cycles.adaptive_threshold = 0.05\n");
+        sb.append("    bpy.context.scene.cycles.max_bounces = 2\n");
+        sb.append("    bpy.context.scene.cycles.diffuse_bounces = 1\n");
+        sb.append("    bpy.context.scene.cycles.glossy_bounces = 1\n");
+        sb.append("    bpy.context.scene.cycles.transmission_bounces = 2\n");
+        sb.append("    bpy.context.scene.cycles.transparent_max_bounces = 2\n");
+        sb.append("    bpy.context.scene.render.resolution_x = 960\n");
+        sb.append("    bpy.context.scene.render.resolution_y = 540\n");
         sb.append("except Exception: pass\n\n");
 
         sb.append("# --- DYNAMIC AI MESH & SCENE GENERATION ---\n");
@@ -447,8 +460,16 @@ public class AIOrchestrator {
         sb.append("        bpy.context.scene.render.engine = 'CYCLES'\n");
         sb.append("        bpy.context.scene.cycles.device = 'CPU'\n");
         sb.append("        bpy.context.scene.cycles.samples = 16\n");
-        sb.append("        bpy.context.scene.render.resolution_x = 1280\n");
-        sb.append("        bpy.context.scene.render.resolution_y = 720\n");
+        sb.append("        bpy.context.scene.cycles.preview_samples = 8\n");
+        sb.append("        bpy.context.scene.cycles.use_adaptive_sampling = True\n");
+        sb.append("        bpy.context.scene.cycles.adaptive_threshold = 0.05\n");
+        sb.append("        bpy.context.scene.cycles.max_bounces = 2\n");
+        sb.append("        bpy.context.scene.cycles.diffuse_bounces = 1\n");
+        sb.append("        bpy.context.scene.cycles.glossy_bounces = 1\n");
+        sb.append("        bpy.context.scene.cycles.transmission_bounces = 2\n");
+        sb.append("        bpy.context.scene.cycles.transparent_max_bounces = 2\n");
+        sb.append("        bpy.context.scene.render.resolution_x = 960\n");
+        sb.append("        bpy.context.scene.render.resolution_y = 540\n");
         sb.append("        bpy.context.scene.render.filepath = 'output/render.png'\n");
         sb.append("        bpy.ops.render.render(write_still=True)\n");
         sb.append("        print('Cycles preview render complete: output/render.png')\n");
@@ -542,6 +563,9 @@ public class AIOrchestrator {
         // 15. Auto-sanitize hallucinated nodes.ShaderNode* constructor syntax
         code = code.replaceAll("(?m)([a-zA-Z0-9_]*nodes?)\\.(ShaderNode[A-Za-z0-9_]+)\\(\\s*location\\s*=\\s*(\\([^)]+\\))\\s*\\)", "$1.new(type='$2')");
         code = code.replaceAll("(?m)([a-zA-Z0-9_]*nodes?)\\.(ShaderNode[A-Za-z0-9_]+)\\(\\)", "$1.new(type='$2')");
+
+        // 16. Cap excessive Cycles sample counts (>= 40) to prevent 2-core CPU runner timeouts
+        code = code.replaceAll("(\\.cycles\\.samples\\s*=\\s*)(?:[4-9]\\d|[1-9]\\d{2,})", "$116");
 
         return code.trim();
     }
