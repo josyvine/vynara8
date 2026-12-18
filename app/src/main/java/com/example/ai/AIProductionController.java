@@ -435,11 +435,12 @@ public class AIProductionController {
      */
     private void injectCustomScriptIntoPlan(ProductionPlan plan, String scriptText) {
         if (plan == null || plan.getTaskGraph() == null || scriptText == null || scriptText.isEmpty()) return;
+        String safeScriptText = applyHeadlessCpuRenderGuard(scriptText);
         for (TaskNode node : plan.getTaskGraph().getAllNodes()) {
             if (node.getOperation() != null && "blender.cloud_generate".equals(node.getOperation().getToolId())) {
                 // Configure ToolOperation parameters cleanly
-                node.getOperation().setParam("bpyScript", scriptText);
-                node.getOperation().setParam("blender_script", scriptText);
+                node.getOperation().setParam("bpyScript", safeScriptText);
+                node.getOperation().setParam("blender_script", safeScriptText);
                 node.getOperation().setParam("is_raw_script", true);
                 node.getOperation().setParam("isRawUserScript", true);
                 node.getOperation().setParam("pipelineMode", AIPipelineMode.PROCEDURAL_PYTHON.getId());
@@ -450,6 +451,67 @@ public class AIProductionController {
                 node.setDescription("Executing standalone procedural Blender script without scene injection");
                 VynaraLogger.system("AIProductionController: Injected raw procedural Python script into task [" + node.getId() + "] (is_raw_script=true)");
             }
+        }
+    }
+
+    /**
+     * Non-destructively attaches a Blender render_pre guard to uploaded user Python scripts
+     * so headless 2-core CPU cloud runners never hang on default 4096 Cycles samples or GPU calls.
+     */
+    private String applyHeadlessCpuRenderGuard(String scriptText) {
+        if (scriptText == null || scriptText.trim().isEmpty()) return scriptText;
+        String code = scriptText.replace("\r\n", "\n");
+        if (code.contains("_vynara_cpu_render_guard")) {
+            return code;
+        }
+
+        // Clamp explicit GPU device assignments or extreme sample counts safely
+        code = code.replaceAll("(\\.cycles\\.device\\s*=\\s*)['\"](?:GPU|CUDA|OPTIX|HIP|METAL|ONEAPI)['\"]", "$1'CPU'");
+        code = code.replaceAll("(\\.cycles\\.samples\\s*=\\s*)(?:[4-9]\\d|[1-9]\\d{2,})", "$116");
+
+        String guardBlock =
+                "import bpy as _v_bpy\n" +
+                "@_v_bpy.app.handlers.persistent\n" +
+                "def _vynara_cpu_render_guard(scene, depsgraph=None):\n" +
+                "    try:\n" +
+                "        if scene and scene.render.engine == 'CYCLES':\n" +
+                "            scene.cycles.device = 'CPU'\n" +
+                "            if scene.cycles.samples > 24:\n" +
+                "                scene.cycles.samples = 16\n" +
+                "            if scene.cycles.preview_samples > 16:\n" +
+                "                scene.cycles.preview_samples = 8\n" +
+                "            scene.cycles.use_adaptive_sampling = True\n" +
+                "            scene.cycles.adaptive_threshold = 0.05\n" +
+                "            if scene.cycles.max_bounces > 4:\n" +
+                "                scene.cycles.max_bounces = 2\n" +
+                "                scene.cycles.diffuse_bounces = 1\n" +
+                "                scene.cycles.glossy_bounces = 1\n" +
+                "                scene.cycles.transmission_bounces = 2\n" +
+                "                scene.cycles.transparent_max_bounces = 2\n" +
+                "    except Exception:\n" +
+                "        pass\n" +
+                "try:\n" +
+                "    if _vynara_cpu_render_guard not in _v_bpy.app.handlers.render_pre:\n" +
+                "        _v_bpy.app.handlers.render_pre.append(_vynara_cpu_render_guard)\n" +
+                "except Exception:\n" +
+                "    pass\n\n";
+
+        // Insert after the last `from __future__` import if present, otherwise at start
+        int insertPos = 0;
+        String[] lines = code.split("\n", -1);
+        int runningOffset = 0;
+        for (String line : lines) {
+            int lineLenWithNewline = line.length() + 1;
+            if (line.trim().startsWith("from __future__ ")) {
+                insertPos = Math.min(code.length(), runningOffset + lineLenWithNewline);
+            }
+            runningOffset += lineLenWithNewline;
+        }
+
+        if (insertPos == 0) {
+            return guardBlock + code;
+        } else {
+            return code.substring(0, insertPos) + "\n" + guardBlock + code.substring(insertPos);
         }
     }
 
