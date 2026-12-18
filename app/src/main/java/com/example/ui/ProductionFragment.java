@@ -1,6 +1,7 @@
 package com.example.ui;
 
 import android.app.Dialog;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -44,6 +45,7 @@ import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class ProductionFragment extends Fragment {
 
@@ -67,9 +69,18 @@ public class ProductionFragment extends Fragment {
     private String pipelineModeId = AIPipelineMode.PROCEDURAL_PYTHON.getId();
     private ArrayList<String> referenceImageUris = new ArrayList<>();
 
+    private Context appContext;
     private AIProductionController controller;
     private ProductionPlan activePlan;
     private final Handler handler = new Handler(Looper.getMainLooper());
+
+    // Lifecycle & deduplication guards to survive tab switches without re-dispatching builds
+    private volatile boolean hasStartedPipeline = false;
+    private volatile boolean hasStartedExecution = false;
+    private volatile boolean isGenerationFinished = false;
+    private volatile boolean isUserCancelled = false;
+    private volatile String lastStatusMessage = "Initializing 3D production pipeline...";
+    private final AtomicBoolean isCorrectionRunning = new AtomicBoolean(false);
 
     public interface CheckpointFeedbackCallback {
         void onRequestChanges(String userFeedback);
@@ -95,6 +106,9 @@ public class ProductionFragment extends Fragment {
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getContext() != null) {
+            appContext = getContext().getApplicationContext();
+        }
         if (getArguments() != null) {
             prompt = getArguments().getString(ARG_PROMPT, prompt);
             style = getArguments().getString(ARG_STYLE, style);
@@ -114,6 +128,10 @@ public class ProductionFragment extends Fragment {
     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
 
+        if (appContext == null && getContext() != null) {
+            appContext = getContext().getApplicationContext();
+        }
+
         tvProjectTitle = view.findViewById(R.id.tv_project_title);
         tvStatus = view.findViewById(R.id.tv_current_task_status);
         tvTaskCounter = view.findViewById(R.id.tv_task_counter);
@@ -122,7 +140,6 @@ public class ProductionFragment extends Fragment {
         rvTasks = view.findViewById(R.id.rv_tasks);
 
         AIPipelineMode activeMode = AIPipelineMode.fromDisplayNameSafe(pipelineModeId);
-        VynaraLogger.system("ProductionFragment: Active pipeline mode -> " + activeMode.getDisplayName() + " [" + activeMode.getId() + "]");
 
         // Format prompt title with ellipsis if long to keep header clean
         String displayTitle = prompt;
@@ -135,13 +152,37 @@ public class ProductionFragment extends Fragment {
         adapter = new TaskNodeAdapter();
         rvTasks.setAdapter(adapter);
 
-        // Initialize Controller bound to shared ProjectRuntime
-        controller = new AIProductionController(requireContext());
+        // Preserve the existing controller instance across tab switches so activePlan & ExecutionEngine are never lost
+        if (controller == null) {
+            controller = new AIProductionController(requireContext());
+        }
 
         // Wire Solution B Failure Interceptor to ExecutionEngine
         setupSelfCorrectionInterceptor();
 
-        // Check if an existing plan is ALREADY IN PROGRESS (Safe TaskGraph check; no isRunning() call)
+        // Check if pipeline has ALREADY been initiated by this fragment (e.g. user returned from Projects/Settings tab)
+        if (hasStartedPipeline) {
+            VynaraLogger.system("ProductionFragment: Re-attaching UI monitor to active background generation (skipping duplicate dispatch)...");
+            if (activePlan != null && activePlan.getTaskGraph() != null) {
+                adapter.setTasks(activePlan.getTaskGraph().getAllNodes());
+                progressBar.setIndeterminate(false);
+
+                int completed = activePlan.getTaskGraph().getCompletedCount();
+                int total = activePlan.getTaskGraph().getTotalCount();
+                int percent = isGenerationFinished ? 100 : (total > 0 ? (int) (((float) completed / total) * 100) : 0);
+
+                progressBar.setProgress(percent);
+                tvProgressPercent.setText(percent + "%");
+                tvTaskCounter.setText("Tasks: " + (isGenerationFinished ? total : completed) + " / " + total);
+            } else {
+                progressBar.setIndeterminate(!isGenerationFinished);
+            }
+            tvStatus.setText(lastStatusMessage);
+            setupActionButtons(view);
+            return;
+        }
+
+        // Check if an existing plan is ALREADY IN PROGRESS on controller
         ProductionPlan existingPlan = controller.getCurrentPlan();
         boolean isPlanActive = false;
         if (existingPlan != null && existingPlan.getTaskGraph() != null) {
@@ -152,6 +193,7 @@ public class ProductionFragment extends Fragment {
 
         if (isPlanActive) {
             VynaraLogger.system("ProductionFragment: Re-attaching to ongoing background generation...");
+            hasStartedPipeline = true;
             activePlan = existingPlan;
             adapter.setTasks(activePlan.getTaskGraph().getAllNodes());
             progressBar.setIndeterminate(false);
@@ -163,41 +205,60 @@ public class ProductionFragment extends Fragment {
             progressBar.setProgress(percent);
             tvProgressPercent.setText(percent + "%");
             tvTaskCounter.setText("Tasks: " + completed + " / " + total);
-            tvStatus.setText("Executing: " + activePlan.getProjectName());
+            lastStatusMessage = "Executing: " + activePlan.getProjectName();
+            tvStatus.setText(lastStatusMessage);
 
             resumeExecutionListener();
             setupActionButtons(view);
             return;
         }
 
+        VynaraLogger.system("ProductionFragment: Active pipeline mode -> " + activeMode.getDisplayName() + " [" + activeMode.getId() + "]");
+
+        // Mark started BEFORE async call so quick tab switches never launch a second plan
+        hasStartedPipeline = true;
+
         // Set UI loading state for new generation
         progressBar.setIndeterminate(true);
         boolean isCustomScript = prompt != null && prompt.startsWith("Custom Script:");
 
         if (isCustomScript) {
-            tvStatus.setText("Packaging custom Python script for execution...");
+            lastStatusMessage = "Packaging custom Python script for execution...";
         } else if (activeMode.isNeural()) {
-            tvStatus.setText("Option C: Initializing Neural Image-to-3D Reconstruction...");
+            lastStatusMessage = "Option C: Initializing Neural Image-to-3D Reconstruction...";
         } else if (activeMode.isInteractive()) {
-            tvStatus.setText("Option B2: Preparing Interactive AI Design Checkpoints...");
+            lastStatusMessage = "Option B2: Preparing Interactive AI Design Checkpoints...";
         } else if (activeMode.isAgentic()) {
-            tvStatus.setText("Option B1: Initializing Autonomous AI Vision Design Loop...");
+            lastStatusMessage = "Option B1: Initializing Autonomous AI Vision Design Loop...";
         } else {
-            tvStatus.setText("Option A: Devising 3D production plan with Gemini...");
+            lastStatusMessage = "Option A: Devising 3D production plan with Gemini...";
         }
+        tvStatus.setText(lastStatusMessage);
 
         // Generate Plan with strict pipeline mode routing
         controller.generatePlanWithGemini(prompt, style, targetEngine, activeMode.getId(), referenceImageUris, new GeminiApiClient.ApiCallback<ProductionPlan>() {
             @Override
             public void onSuccess(ProductionPlan plan) {
                 handler.post(() -> {
+                    if (isUserCancelled) return;
                     activePlan = plan;
-                    progressBar.setIndeterminate(false);
+                    if (progressBar != null && getView() != null) {
+                        progressBar.setIndeterminate(false);
+                    }
                     if (activePlan != null && activePlan.getTaskGraph() != null) {
-                        adapter.setTasks(activePlan.getTaskGraph().getAllNodes());
+                        if (adapter != null && getView() != null) {
+                            adapter.setTasks(activePlan.getTaskGraph().getAllNodes());
+                        }
                         startRealExecutionPipeline();
                     } else {
-                        tvStatus.setText("AI Error: Generated production plan was empty.");
+                        lastStatusMessage = "AI Error: Generated production plan was empty.";
+                        isGenerationFinished = true;
+                        if (tvStatus != null && getView() != null) {
+                            tvStatus.setText(lastStatusMessage);
+                        }
+                        if (getActivity() instanceof MainActivity) {
+                            ((MainActivity) getActivity()).clearActiveProduction();
+                        }
                         VynaraLogger.e("ProductionFragment: Received null or empty TaskGraph from controller.");
                     }
                 });
@@ -206,11 +267,24 @@ public class ProductionFragment extends Fragment {
             @Override
             public void onError(String errorMessage) {
                 handler.post(() -> {
-                    progressBar.setIndeterminate(false);
-                    progressBar.setProgress(0);
-                    tvStatus.setText("AI Error: Generation Failed.");
+                    lastStatusMessage = "AI Error: Generation Failed.";
+                    isGenerationFinished = true;
+                    if (getView() != null) {
+                        if (progressBar != null) {
+                            progressBar.setIndeterminate(false);
+                            progressBar.setProgress(0);
+                        }
+                        if (tvStatus != null) {
+                            tvStatus.setText(lastStatusMessage);
+                        }
+                    }
+                    if (getActivity() instanceof MainActivity) {
+                        ((MainActivity) getActivity()).clearActiveProduction();
+                    }
                     VynaraLogger.e("ProductionFragment: Plan generation failed -> " + errorMessage);
-                    Toast.makeText(getContext(), "AI Workflow Halted: " + errorMessage, Toast.LENGTH_LONG).show();
+                    if (getContext() != null) {
+                        Toast.makeText(getContext(), "AI Workflow Halted: " + errorMessage, Toast.LENGTH_LONG).show();
+                    }
                 });
             }
         });
@@ -221,8 +295,9 @@ public class ProductionFragment extends Fragment {
     private void setupActionButtons(View view) {
         Button btnPause = view.findViewById(R.id.btn_pause_production);
         if (btnPause != null) {
+            ExecutionEngine engine = controller.getExecutionEngine();
+            btnPause.setText(engine.isPaused() ? "Resume" : "Pause");
             btnPause.setOnClickListener(v -> {
-                ExecutionEngine engine = controller.getExecutionEngine();
                 if (engine.isPaused()) {
                     engine.resume();
                     btnPause.setText("Pause");
@@ -241,6 +316,9 @@ public class ProductionFragment extends Fragment {
         if (btnCancel != null) {
             btnCancel.setOnClickListener(v -> {
                 VynaraLogger.system("ProductionFragment: Generation cancelled by user.");
+                isUserCancelled = true;
+                isGenerationFinished = true;
+                GitHubWorkflowBridge.cancelActivePolling();
                 controller.getExecutionEngine().cancel();
                 if (getActivity() instanceof MainActivity) {
                     ((MainActivity) getActivity()).clearActiveProduction();
@@ -274,110 +352,138 @@ public class ProductionFragment extends Fragment {
         if (engine == null) return;
 
         engine.setTaskFailureInterceptor((task, graph) -> {
+            if (isUserCancelled || isGenerationFinished) {
+                VynaraLogger.system("ProductionFragment: Self-correction aborted (generation cancelled or already finished).");
+                return false;
+            }
+
             if (!task.canRetry()) {
                 VynaraLogger.e("ProductionFragment: Task [" + task.getId() + "] exceeded max self-correction retries.");
                 return false;
             }
 
-            // 1. Resolve Traceback from all available sources
-            String traceback = GitHubWorkflowBridge.getLastBlenderTraceback();
-            if (traceback == null || traceback.trim().isEmpty()) {
-                traceback = GitHubWorkflowBridge.getLastBlenderError();
-            }
-            if (traceback == null || traceback.trim().isEmpty()) {
-                traceback = task.getErrorMessage();
-            }
-            if (traceback == null || traceback.trim().isEmpty()) {
-                traceback = "ExecutionTimeout or Headless Worker Error: Execution timed out or halted without an explicit Python traceback.";
+            if (!isCorrectionRunning.compareAndSet(false, true)) {
+                VynaraLogger.system("ProductionFragment: Self-correction already in progress; skipping overlapping trigger.");
+                return false;
             }
 
-            // 2. Resolve Script from Operation params, Master script, or local Cache file
-            String failedScript = task.getRepairedScript();
-
-            if (failedScript == null || failedScript.trim().isEmpty()) {
-                if (task.getOperation() != null) {
-                    Object scriptObj = task.getOperation().getParam("bpyScript", null);
-                    if (scriptObj == null) {
-                        scriptObj = task.getOperation().getParam("blender_script", null);
-                    }
-                    if (scriptObj != null) {
-                        failedScript = String.valueOf(scriptObj);
-                    }
+            try {
+                // 1. Resolve Traceback from all available sources
+                String traceback = GitHubWorkflowBridge.getLastBlenderTraceback();
+                if (traceback == null || traceback.trim().isEmpty()) {
+                    traceback = GitHubWorkflowBridge.getLastBlenderError();
                 }
-            }
+                if (traceback == null || traceback.trim().isEmpty()) {
+                    traceback = task.getErrorMessage();
+                }
+                if (traceback == null || traceback.trim().isEmpty()) {
+                    traceback = "ExecutionTimeout or Headless Worker Error: Execution timed out or halted without an explicit Python traceback.";
+                }
 
-            if (failedScript == null || failedScript.trim().isEmpty()) {
-                failedScript = BlenderWorkerAgent.getLastMasterScript();
-            }
+                // 2. Resolve Script from Operation params, Master script, or local Cache file
+                String failedScript = task.getRepairedScript();
 
-            // Fallback: Read from local script cache if uploaded by user
-            if (failedScript == null || failedScript.trim().isEmpty()) {
-                try {
-                    File cachedScript = new File(requireContext().getCacheDir(), "scripts/custom_user_script.py");
-                    if (cachedScript.exists() && cachedScript.length() > 0) {
-                        byte[] b = new byte[(int) cachedScript.length()];
-                        try (FileInputStream fis = new FileInputStream(cachedScript)) {
-                            int r = fis.read(b);
-                            if (r > 0) {
-                                failedScript = new String(b, 0, r, StandardCharsets.UTF_8);
-                            }
+                if (failedScript == null || failedScript.trim().isEmpty()) {
+                    if (task.getOperation() != null) {
+                        Object scriptObj = task.getOperation().getParam("bpyScript", null);
+                        if (scriptObj == null) {
+                            scriptObj = task.getOperation().getParam("blender_script", null);
+                        }
+                        if (scriptObj != null) {
+                            failedScript = String.valueOf(scriptObj);
                         }
                     }
-                } catch (Exception ignored) {}
-            }
+                }
 
-            if (failedScript == null || failedScript.trim().isEmpty()) {
-                VynaraLogger.e("ProductionFragment: Self-correction missing script context. Cannot repair.");
-                return false;
-            }
+                if (failedScript == null || failedScript.trim().isEmpty()) {
+                    failedScript = BlenderWorkerAgent.getLastMasterScript();
+                }
 
-            handler.post(() -> tvStatus.setText("AI Self-Correction: Optimizing and repairing script..."));
+                // Fallback: Read from local script cache if uploaded by user
+                if ((failedScript == null || failedScript.trim().isEmpty()) && appContext != null) {
+                    try {
+                        File cachedScript = new File(appContext.getCacheDir(), "scripts/custom_user_script.py");
+                        if (cachedScript.exists() && cachedScript.length() > 0) {
+                            byte[] b = new byte[(int) cachedScript.length()];
+                            try (FileInputStream fis = new FileInputStream(cachedScript)) {
+                                int r = fis.read(b);
+                                if (r > 0) {
+                                    failedScript = new String(b, 0, r, StandardCharsets.UTF_8);
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
 
-            String repairPrompt;
-            boolean isTimeout = traceback.toLowerCase().contains("timeout") || traceback.contains("600s") || traceback.contains("timed out");
+                if (failedScript == null || failedScript.trim().isEmpty()) {
+                    VynaraLogger.e("ProductionFragment: Self-correction missing script context. Cannot repair.");
+                    return false;
+                }
 
-            if (isTimeout) {
-                repairPrompt = "PERFORMANCE OPTIMIZATION: The Blender script timed out during headless execution. " +
-                        "Optimize the code to run in under 60 seconds: batch or join repeated mesh primitives (e.g. windows, floors, mullions, wheels) using bmesh or bpy.ops.object.join(), reduce individual scene object counts, avoid per-object loops with bpy.ops transform applications, and cleanly export to output/model.glb.";
-            } else {
-                repairPrompt = (prompt != null && !prompt.trim().isEmpty())
-                        ? prompt
-                        : "Custom Blender Python script. Fix all runtime errors, missing operators, or syntax issues.";
-            }
+                lastStatusMessage = "AI Self-Correction: Optimizing and repairing script...";
+                handler.post(() -> {
+                    if (tvStatus != null && getView() != null) {
+                        tvStatus.setText(lastStatusMessage);
+                    }
+                });
 
-            String repairedScript = controller.getAiCorrector().correctBlenderScriptSync(repairPrompt, failedScript, traceback);
+                String repairPrompt;
+                boolean isTimeout = traceback.toLowerCase().contains("timeout") || traceback.contains("600s") || traceback.contains("960s") || traceback.contains("timed out");
 
-            if (repairedScript == null || repairedScript.trim().isEmpty()) {
-                VynaraLogger.e("ProductionFragment: Gemini could not resolve script traceback.");
-                return false;
-            }
+                if (isTimeout) {
+                    repairPrompt = "PERFORMANCE OPTIMIZATION: The Blender script timed out during headless execution. " +
+                            "Optimize the code to run in under 60 seconds: set bpy.context.scene.cycles.samples = 16, max_bounces = 2, batch or join repeated mesh primitives (e.g. windows, floors, mullions, wheels) using bmesh or bpy.ops.object.join(), reduce individual scene object counts, avoid per-object loops with bpy.ops transform applications, and cleanly export to output/model.glb.";
+                } else {
+                    repairPrompt = (prompt != null && !prompt.trim().isEmpty())
+                            ? prompt
+                            : "Custom Blender Python script. Fix all runtime errors, missing operators, or syntax issues.";
+                }
 
-            task.incrementRetryCount();
-            task.setRepairedScript(repairedScript);
-            task.setLastTraceback(traceback);
-            task.setStatus(TaskNode.Status.RETRYING);
+                String repairedScript = controller.getAiCorrector().correctBlenderScriptSync(repairPrompt, failedScript, traceback);
 
-            VynaraLogger.logSelfCorrectionRepair();
+                if (isUserCancelled || isGenerationFinished) {
+                    return false;
+                }
 
-            handler.post(() -> tvStatus.setText("AI Self-Correction: Re-dispatching build (Attempt 2)..."));
+                if (repairedScript == null || repairedScript.trim().isEmpty()) {
+                    VynaraLogger.e("ProductionFragment: Gemini could not resolve script traceback.");
+                    return false;
+                }
 
-            if (task.getOperation() != null) {
-                task.getOperation().setParam("bpyScript", repairedScript);
-                task.getOperation().setParam("blender_script", repairedScript);
-            }
+                task.incrementRetryCount();
+                task.setRepairedScript(repairedScript);
+                task.setLastTraceback(traceback);
+                task.setStatus(TaskNode.Status.RETRYING);
 
-            ToolExecutor executor = controller.getToolExecutor() != null 
-                    ? controller.getToolExecutor() 
-                    : controller.getRuntime().getToolExecutor();
+                VynaraLogger.logSelfCorrectionRepair();
 
-            boolean retrySuccess = executor != null && executor.executeOperation(task.getOperation());
+                lastStatusMessage = "AI Self-Correction: Re-dispatching build (Attempt 2)...";
+                handler.post(() -> {
+                    if (tvStatus != null && getView() != null) {
+                        tvStatus.setText(lastStatusMessage);
+                    }
+                });
 
-            if (retrySuccess) {
-                VynaraLogger.system("ProductionFragment: Run 2 succeeded! 3D model built with 0 errors.");
-                return true;
-            } else {
-                VynaraLogger.e("ProductionFragment: Attempt 2 build failed after repair.");
-                return false;
+                if (task.getOperation() != null) {
+                    task.getOperation().setParam("bpyScript", repairedScript);
+                    task.getOperation().setParam("blender_script", repairedScript);
+                }
+
+                ToolExecutor executor = controller.getToolExecutor() != null 
+                        ? controller.getToolExecutor() 
+                        : controller.getRuntime().getToolExecutor();
+
+                boolean retrySuccess = executor != null && executor.executeOperation(task.getOperation());
+
+                if (retrySuccess) {
+                    VynaraLogger.system("ProductionFragment: Run 2 succeeded! 3D model built with 0 errors.");
+                    return true;
+                } else {
+                    VynaraLogger.e("ProductionFragment: Attempt 2 build failed after repair.");
+                    return false;
+                }
+            } finally {
+                isCorrectionRunning.set(false);
             }
         });
     }
@@ -389,6 +495,7 @@ public class ProductionFragment extends Fragment {
         if (getContext() == null || getActivity() == null || getActivity().isFinishing()) return;
 
         handler.post(() -> {
+            if (getContext() == null || getActivity() == null || getActivity().isFinishing()) return;
             Dialog dialog = new Dialog(requireContext());
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             dialog.setContentView(R.layout.dialog_checkpoint_review);
@@ -464,57 +571,91 @@ public class ProductionFragment extends Fragment {
      * Executes the background tool execution pipeline on the shared runtime.
      */
     private void startRealExecutionPipeline() {
+        if (hasStartedExecution) {
+            VynaraLogger.system("ProductionFragment: Execution pipeline already active; skipping duplicate start.");
+            return;
+        }
+
         if (activePlan == null || activePlan.getTaskGraph() == null) {
-            tvStatus.setText("AI Error: Failed to compile production plan.");
+            lastStatusMessage = "AI Error: Failed to compile production plan.";
+            isGenerationFinished = true;
+            if (tvStatus != null && getView() != null) {
+                tvStatus.setText(lastStatusMessage);
+            }
             VynaraLogger.e("ProductionFragment: Active plan or TaskGraph is null. Execution aborted.");
             return;
         }
+
+        hasStartedExecution = true;
 
         controller.executeCurrentPlan(new ExecutionEngine.ExecutionCallback() {
             @Override
             public void onTaskUpdated(TaskNode node, TaskGraph graph) {
                 handler.post(() -> {
+                    if (isUserCancelled) return;
                     if (node != null) {
                         if (node.getStatus() == TaskNode.Status.RETRYING) {
-                            tvStatus.setText("AI Self-Correction: Repaired script. Re-dispatching build...");
+                            lastStatusMessage = "AI Self-Correction: Repaired script. Re-dispatching build...";
                         } else {
-                            tvStatus.setText("Executing: " + node.getTitle());
+                            lastStatusMessage = "Executing: " + node.getTitle();
                         }
-                        adapter.setTasks(graph.getAllNodes());
+                    }
+                    if (getView() == null || !isAdded()) return;
+                    if (node != null) {
+                        if (tvStatus != null) tvStatus.setText(lastStatusMessage);
+                        if (adapter != null) adapter.setTasks(graph.getAllNodes());
                     }
                     int completed = graph.getCompletedCount();
                     int total = graph.getTotalCount();
-                    int percent = (int) (((float) completed / total) * 100);
+                    int percent = total > 0 ? (int) (((float) completed / total) * 100) : 0;
 
-                    progressBar.setProgress(percent);
-                    tvProgressPercent.setText(percent + "%");
-                    tvTaskCounter.setText("Tasks: " + completed + " / " + total);
+                    if (progressBar != null) progressBar.setProgress(percent);
+                    if (tvProgressPercent != null) tvProgressPercent.setText(percent + "%");
+                    if (tvTaskCounter != null) tvTaskCounter.setText("Tasks: " + completed + " / " + total);
                 });
             }
 
             @Override
             public void onGraphCompleted(TaskGraph graph) {
                 handler.post(() -> {
-                    tvStatus.setText("AI Status: All Tasks Completed Successfully! ✦");
-                    progressBar.setProgress(100);
-                    tvProgressPercent.setText("100%");
-                    tvTaskCounter.setText("Tasks: " + graph.getTotalCount() + " / " + graph.getTotalCount());
+                    if (isUserCancelled) return;
+                    lastStatusMessage = "AI Status: All Tasks Completed Successfully! ✦";
+                    isGenerationFinished = true;
+
+                    if (getView() != null && isAdded()) {
+                        if (tvStatus != null) tvStatus.setText(lastStatusMessage);
+                        if (progressBar != null) progressBar.setProgress(100);
+                        if (tvProgressPercent != null) tvProgressPercent.setText("100%");
+                        if (tvTaskCounter != null) tvTaskCounter.setText("Tasks: " + graph.getTotalCount() + " / " + graph.getTotalCount());
+                    }
                     VynaraLogger.system("ProductionFragment: TaskGraph completed all tasks cleanly.");
                     
                     if (getActivity() instanceof MainActivity) {
                         ((MainActivity) getActivity()).clearActiveProduction();
                     }
                     
-                    Toast.makeText(getContext(), "3D Generation Complete!", Toast.LENGTH_LONG).show();
+                    if (getContext() != null) {
+                        Toast.makeText(getContext(), "3D Generation Complete!", Toast.LENGTH_LONG).show();
+                    }
                 });
             }
 
             @Override
             public void onError(String errorMessage) {
                 handler.post(() -> {
-                    tvStatus.setText("AI Error: Pipeline Halted.");
+                    lastStatusMessage = "AI Error: Pipeline Halted.";
+                    isGenerationFinished = true;
+
+                    if (getView() != null && isAdded() && tvStatus != null) {
+                        tvStatus.setText(lastStatusMessage);
+                    }
+                    if (getActivity() instanceof MainActivity) {
+                        ((MainActivity) getActivity()).clearActiveProduction();
+                    }
                     VynaraLogger.e("ProductionFragment: Pipeline execution error: " + errorMessage);
-                    Toast.makeText(getContext(), "Workflow halted: " + errorMessage, Toast.LENGTH_LONG).show();
+                    if (getContext() != null) {
+                        Toast.makeText(getContext(), "Workflow halted: " + errorMessage, Toast.LENGTH_LONG).show();
+                    }
                 });
             }
         });
@@ -523,6 +664,17 @@ public class ProductionFragment extends Fragment {
     @Override
     public void onDestroyView() {
         super.onDestroyView();
+        tvProjectTitle = null;
+        tvStatus = null;
+        tvTaskCounter = null;
+        tvProgressPercent = null;
+        progressBar = null;
+        rvTasks = null;
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
         handler.removeCallbacksAndMessages(null);
     }
 }
