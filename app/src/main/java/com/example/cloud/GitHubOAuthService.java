@@ -63,6 +63,7 @@ public class GitHubOAuthService {
             "jobs:\n" +
             "  build_3d_asset:\n" +
             "    runs-on: ubuntu-latest\n" +
+            "    timeout-minutes: 15\n" +
             "\n" +
             "    steps:\n" +
             "      - name: Checkout Code\n" +
@@ -79,7 +80,7 @@ public class GitHubOAuthService {
             "        if: steps.blender-cache.outputs.cache-hit != 'true'\n" +
             "        run: |\n" +
             "          sudo mkdir -p /opt/blender\n" +
-            "          curl -sL https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/blender\n" +
+            "          curl -sL --connect-timeout 30 --max-time 180 https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz | sudo tar -xJ --strip-components=1 -C /opt/blender\n" +
             "\n" +
             "      - name: Execute Blender Python Script\n" +
             "        env:\n" +
